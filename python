@@ -1,0 +1,747 @@
+import math
+import time
+import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import ttk
+from tkinter.scrolledtext import ScrolledText
+
+MATH_NAMES = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
+MATH_NAMES.update(ln=math.log, abs=abs)
+
+
+def parse_fn(text):
+    code = compile(text.strip().replace("^", "**"), "<function>", "eval")
+    return lambda x: eval(code, {"__builtins__": {}}, {**MATH_NAMES, "x": x})
+
+
+def numbers(text):
+    return [float(t) for t in text.replace(",", " ").replace(";", " ").split()]
+
+
+def fmt(v):
+    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+        return "-"
+    if isinstance(v, (str, int)):
+        return str(v)
+    if v != 0 and (abs(v) >= 1e7 or abs(v) < 1e-5):
+        return f"{v:.5e}"
+    return f"{v:.7f}".rstrip("0").rstrip(".")
+
+
+def table(headers, rows, mark=None):
+    cells = [[fmt(c) for c in row] for row in rows]
+    widths = [max([len(str(h))] + [len(r[i]) for r in cells]) for i, h in enumerate(headers)]
+    line = lambda row: "  ".join(str(c).rjust(widths[i]) for i, c in enumerate(row))
+    out = [line(headers), "-" * (sum(widths) + 2 * (len(widths) - 1))]
+    for i, row in enumerate(cells):
+        out.append(line(row) + ("   <-- asked in the exercise" if i == mark else ""))
+    return "\n".join(out)
+
+
+def facts(*pairs):
+    return "\n".join(f"{k}: {fmt(v)}" for k, v in pairs)
+
+
+def solve_linear(A, b):
+    n = len(b)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(M[r][c]))
+        M[c], M[p] = M[p], M[c]
+        for r in range(c + 1, n):
+            q = M[r][c] / M[c][c]
+            M[r] = [t - q * u for t, u in zip(M[r], M[c])]
+    x = [0.0] * n
+    for i in reversed(range(n)):
+        x[i] = (M[i][n] - sum(M[i][j] * x[j] for j in range(i + 1, n))) / M[i][i]
+    return x
+
+
+def simpson(f, a, b, n):
+    h = (b - a) / n
+    total = f(a) + f(b)
+    for i in range(1, n):
+        total += (4 if i % 2 else 2) * f(a + i * h)
+    return total * h / 3
+
+#for solving part 
+
+#linear regression
+def solve_regression(v, mark=None):
+    xs, ys, m = numbers(v["x"]), numbers(v["y"]), int(v["degree"])
+    n = len(xs)
+    if n != len(ys) or n < m + 1:
+        raise ValueError("x and y need the same count, with at least degree + 1 points.")
+
+    A = [[sum(x ** (j + k) for x in xs) for k in range(m + 1)] for j in range(m + 1)]
+    b = [sum(y * x ** j for x, y in zip(xs, ys)) for j in range(m + 1)]
+    a = solve_linear(A, b)
+    predict = lambda x: sum(c * x ** i for i, c in enumerate(a))
+
+    y_mean = sum(ys) / n
+    st = sum((y - y_mean) ** 2 for y in ys)
+    sr = sum((y - predict(x)) ** 2 for x, y in zip(xs, ys))
+    sy = math.sqrt(st / (n - 1))
+    syx = math.sqrt(sr / (n - m - 1)) if n > m + 1 else float("nan")
+    r2 = (st - sr) / st
+    r = math.sqrt(r2) * (-1 if m == 1 and a[1] < 0 else 1)
+
+    terms = [fmt(c) + ("" if i == 0 else "x" if i == 1 else f"x^{i}") for i, c in enumerate(a)]
+    text = "y = " + " + ".join(terms) + "\n\n"
+    text += facts(("Intercept a0", a[0]), ("Slope a1", a[1]), ("St", st), ("Sr", sr),
+                  ("Std. deviation sy", sy), ("Std. error sy/x", syx), ("r^2", r2), ("r", r))
+    text += "\n" + ("sy/x < sy, so the model has merit." if syx < sy else "sy/x >= sy, the model adds little.")
+
+    if v["xp"].strip() and v["yp"].strip():
+        xp, yp = float(v["xp"]), float(v["yp"])
+        resid = abs(yp - predict(xp))
+        text += f"\n\nTest point ({fmt(xp)}, {fmt(yp)}): predicted {fmt(predict(xp))}, residual {fmt(resid)}, 2*sy/x = {fmt(2 * syx)}\n"
+        text += "The residual is larger than 2*sy/x, so the point is suspect." if resid > 2 * syx else "The point is consistent with the fit."
+
+    text += "\n\n" + table(["x", "y", "fit", "residual"], [[x, y, predict(x), y - predict(x)] for x, y in zip(xs, ys)])
+    return text, dict(points=list(zip(xs, ys)), fn=predict, lo=min(xs), hi=max(xs))
+
+# Roots
+def solve_roots(v, mark=None):
+    f, method = parse_fn(v["f"]), v["method"]
+    a, b = float(v["a"]), float(v["b"] or 0)
+    es, max_iter = float(v["es"]), int(v["max_iter"])
+    rows, note = [], ""
+
+    if method in ("Bisection", "False position"):
+        lo, hi, old = a, b, None
+        if f(lo) * f(hi) > 0:
+            raise ValueError("f(xl) and f(xu) have the same sign, so there is no bracket. Input another interval.")
+        head = ["i", "xl", "xu", "xr", "f(xr)", "ea %"]
+        for i in range(1, max_iter + 1):
+            fl, fu = f(lo), f(hi)
+            r = (lo + hi) / 2 if method == "Bisection" else hi - fu * (lo - hi) / (fl - fu)
+            fr = f(r)
+            ea = abs((r - old) / r) * 100 if old is not None else None
+            rows.append([i, lo, hi, r, fr, ea])
+            root = r
+            if fr == 0 or (ea is not None and ea < es):
+                break
+            lo, hi = (lo, r) if fl * fr < 0 else (r, hi)
+            old = r
+
+    elif method == "Fixed-point":
+        g, x = parse_fn(v["g"]), a
+        head = ["i", "xi", "ea %"]
+        rows.append([0, x, None])
+        slope = abs((g(x + 1e-6) - g(x - 1e-6)) / 2e-6)
+        note = f"|g'(x0)| = {fmt(slope)}: " + ("below 1, so it converges." if slope < 1 else "at least 1, so it may diverge.")
+        for i in range(1, max_iter + 1):
+            new = g(x)
+            ea = abs((new - x) / new) * 100
+            rows.append([i, new, ea])
+            x = new
+            if ea < es:
+                break
+        root = x
+
+    else:
+        head = ["i", "xi", "f(xi)", "ea %"]
+        x, prev = (b if method == "Secant" else a), a
+        rows.append([0, a, f(a), None])
+        if method == "Secant":
+            rows.append([1, b, f(b), None])
+        for i in range(1, max_iter + 1):
+            if method == "Newton-Raphson":
+                h = 1e-6 * (abs(x) or 1)
+                new = x - f(x) * 2 * h / (f(x + h) - f(x - h))
+            elif method == "Secant":
+                new = x - f(x) * (prev - x) / (f(prev) - f(x))
+            else:
+                new = x - b * x * f(x) / (f(x + b * x) - f(x))
+            ea = abs((new - x) / new) * 100
+            rows.append([i + (method == "Secant"), new, f(new), ea])
+            prev, x = x, new
+            if ea < es or f(new) == 0:
+                break
+        root = x
+
+    text = facts(("Root", root), ("f(root)", f(root)), ("Iterations", sum(1 for r in rows if r[0] > 0)))
+    text += ("\n" + note if note else "") + "\n\n" + table(head, rows)
+    if method in ("Bisection", "False position"):
+        pad = (max(a, b, root) - min(a, b, root)) * 0.1 or 1
+        lo, hi = min(a, b, root) - pad, max(a, b, root) + pad
+    else:
+        lo, hi = root - max(1, abs(root)), root + max(1, abs(root))
+    return text, dict(fn=f, lo=lo, hi=hi, mark=root)
+
+#Integration
+def solve_integral(v, mark=None):
+    f = parse_fn(v["f"])
+    a, b, n = parse_fn(v["a"])(0), parse_fn(v["b"])(0), int(v["n"])
+    h = (b - a) / n
+    x = lambda i: a + i * h
+    total = lambda lo, hi, step, fn: sum(fn(i) for i in range(lo, hi + 1, step))
+
+    midpoint = h * total(0, n - 1, 1, lambda i: f(x(i) + h / 2))
+    trapezoid = h / 2 * (f(a) + f(b) + 2 * total(1, n - 1, 1, lambda i: f(x(i))))
+    simpson13 = simpson(f, a, b, n) if n % 2 == 0 else None
+    simpson38 = None
+    if n % 3 == 0:
+        simpson38 = 3 * h / 8 * (f(a) + f(b)
+                                 + 3 * total(1, n - 1, 1, lambda i: f(x(i)) if i % 3 else 0)
+                                 + 2 * total(3, n - 3, 3, lambda i: f(x(i))))
+
+    exact = float(v["exact"]) if v["exact"].strip() else simpson(f, a, b, 20000)
+    rows = []
+    for name, est, need in [("Midpoint rule", midpoint, ""), ("Trapezoidal rule", trapezoid, ""),
+                            ("Simpson 1/3 rule", simpson13, "even n"), ("Simpson 3/8 rule", simpson38, "n divisible by 3")]:
+        if est is None:
+            rows.append([name, f"n/a (needs {need})", "", ""])
+        else:
+            rows.append([name, est, abs(exact - est), abs((exact - est) / exact) * 100])
+    label = "Exact value" if v["exact"].strip() else "Reference (fine Simpson)"
+    text = facts((label, exact), ("Step h", h)) + "\n\n" + table(["Method", "Estimate", "Abs. error", "et %"], rows, mark)
+    if n <= 20:
+        text += "\n\nNodes\n" + table(["i", "xi", "f(xi)"], [[i, x(i), f(x(i))] for i in range(n + 1)])
+    return text, dict(fn=f, lo=a, hi=b, shade=(a, b))
+
+# Multiple Differentiation
+def solve_derivative(v, mark=None):
+    f, x, h = parse_fn(v["f"]), float(v["x"]), float(v["h"])
+    e, e2 = 1e-3 * max(1, abs(x)), 1e-2 * max(1, abs(x))
+    ref1 = (-f(x + 2 * e) + 8 * f(x + e) - 8 * f(x - e) + f(x - 2 * e)) / (12 * e)
+    ref2 = (-f(x + 2 * e2) + 16 * f(x + e2) - 30 * f(x) + 16 * f(x - e2) - f(x - 2 * e2)) / (12 * e2 ** 2)
+
+    first = [("f' Forward O(h)", (f(x + h) - f(x)) / h),
+             ("f' Backward O(h)", (f(x) - f(x - h)) / h),
+             ("f' Central O(h^2)", (f(x + h) - f(x - h)) / (2 * h)),
+             ("f' Forward, high accuracy O(h^2)", (-f(x + 2 * h) + 4 * f(x + h) - 3 * f(x)) / (2 * h)),
+             ("f' Backward, second order O(h^2)", (3 * f(x) - 4 * f(x - h) + f(x - 2 * h)) / (2 * h)),
+             ("f' Central O(h^4)", (-f(x + 2 * h) + 8 * f(x + h) - 8 * f(x - h) + f(x - 2 * h)) / (12 * h))]
+    second = [("f'' Forward", (f(x + 2 * h) - 2 * f(x + h) + f(x)) / h ** 2),
+              ("f'' Backward", (f(x) - 2 * f(x - h) + f(x - 2 * h)) / h ** 2),
+              ("f'' Central", (f(x + h) - 2 * f(x) + f(x - h)) / h ** 2)]
+    rows = lambda items, ref: [[n, d, abs(ref - d), abs((ref - d) / ref) * 100 if ref else None] for n, d in items]
+    head = ["Formula", "Estimate", "|Error|", "et %"]
+    text = facts(("f(x)", f(x)), ("Reference f'(x)", ref1), ("Reference f''(x)", ref2))
+    text += "\n\n" + table(head, rows(first, ref1), mark) + "\n\n" + table(head, rows(second, ref2))
+    span = max(4 * h, 0.5 * max(1, abs(x)))
+    return text, dict(fn=f, lo=x - span, hi=x + span, tangent=(x, f(x), ref1))
+
+# Linear Systems
+def solve_system(v, mark=None):
+    rows = [numbers(line) for line in v["matrix"].strip().splitlines() if line.strip()]
+    n, method, pivot = len(rows), v["method"], v["pivot"]
+    if any(len(r) != n + 1 for r in rows):
+        raise ValueError("Enter n rows, each with n coefficients followed by the constant b.")
+    names = v["names"].split() or [f"x{i + 1}" for i in range(n)]
+    head, out, x = names + ["b"], [], [0.0] * n
+
+    if method in ("Gauss elimination", "Gauss-Jordan"):
+        M = [r[:] for r in rows]
+        out.append("Augmented matrix\n" + table(head, M))
+        for c in range(n):
+            if pivot:
+                p = max(range(c, n), key=lambda r: abs(M[r][c]))
+                if p != c:
+                    M[c], M[p] = M[p], M[c]
+                    out.append(f"Swap R{c + 1} and R{p + 1}\n" + table(head, M))
+            if abs(M[c][c]) < 1e-12:
+                raise ValueError(f"Zero pivot in row {c + 1}. Turn on pivoting, or there is no unique solution.")
+            if method == "Gauss-Jordan":
+                d = M[c][c]
+                M[c] = [t / d for t in M[c]]
+                for r in range(n):
+                    if r != c:
+                        q = M[r][c]
+                        M[r] = [t - q * u for t, u in zip(M[r], M[c])]
+                out.append(f"Column {c + 1}: normalize R{c + 1}, clear the other rows\n" + table(head, M))
+            else:
+                for r in range(c + 1, n):
+                    q = M[r][c] / M[c][c]
+                    M[r] = [t - q * u for t, u in zip(M[r], M[c])]
+                out.append(f"Forward elimination, column {c + 1}\n" + table(head, M))
+        for i in reversed(range(n)):
+            known = 0 if method == "Gauss-Jordan" else sum(M[i][j] * x[j] for j in range(i + 1, n))
+            x[i] = (M[i][n] - known) / M[i][i]
+    else:  # Gauss-Seidel or Jacobi
+        A, b, es = [r[:n] for r in rows], [r[n] for r in rows], float(v["es"])
+        dominant = lambda A: all(abs(r[i]) > sum(abs(t) for j, t in enumerate(r) if j != i) for i, r in enumerate(A))
+        note = "Diagonally dominant, so convergence is guaranteed." if dominant(A) else "Not strictly diagonally dominant; convergence is not guaranteed."
+        if not dominant(A) and pivot:
+            order = []
+            for c in range(n):
+                order.append(max((r for r in range(n) if r not in order), key=lambda r: abs(A[r][c])))
+            A, b = [A[i] for i in order], [b[i] for i in order]
+            note += " Rows reordered to " + ", ".join(f"R{i + 1}" for i in order) + "."
+        history, converged = [], False
+        for k in range(1, 2001):
+            old = x[:]
+            source = x if method == "Gauss-Seidel" else old
+            new = x if method == "Gauss-Seidel" else [0.0] * n
+            for i in range(n):
+                new[i] = (b[i] - sum(A[i][j] * source[j] for j in range(n) if j != i)) / A[i][i]
+            x = new
+            ea = [abs((x[i] - old[i]) / x[i]) * 100 if x[i] else (math.inf if old[i] else 0.0) for i in range(n)]
+            history.append([k] + x + [max(ea)])
+            if max(ea) < es:
+                converged = True
+                break
+            if any(not math.isfinite(t) for t in x):
+                break
+        out.append(note + ("" if converged else " It did not converge within the iteration limit."))
+        out.append(table(["iter"] + names + ["max ea %"], history))
+
+    residual = max(abs(sum(r[j] * x[j] for j in range(n)) - r[n]) for r in rows)
+    answer = facts(*zip(names, x), ("Largest residual", residual))
+    return answer + "\n\n" + "\n\n".join(out), dict(bars=(names, x))
+
+
+#Labels for each Calculators Inputs
+ROOT_METHODS = ["Bisection", "False position", "Fixed-point", "Newton-Raphson", "Secant", "Modified secant"]
+CHAPTERS = [
+    ("Ch 5  Regression", solve_regression, dict(degree="1"), [
+        ("x", "x values   (e.g. 1 2 3 4 5)", "entry", None),
+        ("y", "y values   (e.g. 2.1 3.9 6.2 8.1 9.8)", "entry", None),
+        ("degree", "Polynomial degree (1 = straight line)", "entry", None),
+        ("xp", "Test point x (optional)", "entry", None), ("yp", "Test point y (optional)", "entry", None)]),
+    ("Ch 6  Roots", solve_roots, dict(method="Bisection", es="0.01", max_iter="100"), [
+        ("method", "Method", "combo", ROOT_METHODS),
+        ("f", "f(x) = 0   (e.g. x^3 - x - 2)", "entry", None),
+        ("g", "g(x), fixed-point only   (e.g. sqrt(x + 2))", "entry", None),
+        ("a", "a: lower guess xl, or starting guess x0", "entry", None),
+        ("b", "b: upper guess xu, second guess x1, or delta", "entry", None),
+        ("es", "Stop when ea (%) <", "entry", None), ("max_iter", "Max iterations", "entry", None)]),
+    ("Ch 7  Integration", solve_integral, dict(n="4"), [
+        ("f", "f(x)   (e.g. 5*x^2 + 3*x)", "entry", None),
+        ("a", "a (lower limit)", "entry", None), ("b", "b (upper limit, pi is allowed)", "entry", None),
+        ("n", "Segments n", "entry", None), ("exact", "Exact value (optional)", "entry", None)]),
+    ("Ch 8  Differentiation", solve_derivative, dict(h="0.1"), [
+        ("f", "f(x)   (e.g. 10*exp(-0.2*x))", "entry", None),
+        ("x", "Point x", "entry", None), ("h", "Step size h", "entry", None)]),
+    ("Ch 10  Linear systems", solve_system, dict(method="Gauss elimination", pivot=True, es="0.01"), [
+        ("method", "Method", "combo", ["Gauss elimination", "Gauss-Jordan", "Gauss-Seidel", "Jacobi"]),
+        ("pivot", "Pivoting / reorder rows", "check", None), ("es", "Stop when ea (%) <", "entry", None),
+        ("names", "Variable names (optional)", "entry", None),
+        ("matrix", "Augmented matrix [A | b]: one row per line,\ncoefficients first, then the constant", "text", None)]),
+]
+
+#Interface
+BG, CARD, CARD_HI, FIELD, BORDER = "#0b0b0c", "#17171a", "#222227", "#1f1f23", "#2c2c33"
+FG, MUTED, ACCENT, ACCENT_HI, BLUE, RED = "#ececec", "#8b8b94", "#ff5a1f", "#ff8049", "#4da3ff", "#ff6b6b"
+ENTRY_STYLE = dict(bg=FIELD, fg=FG, insertbackground=FG, relief="flat", highlightthickness=1,
+                   highlightbackground=BORDER, highlightcolor=ACCENT)
+BLURBS = {"5": "Assessing your data points",
+          "6": "Bisection, false position, Newton, secant",
+          "7": "Midpoint, trapezoidal and Simpson rules",
+          "8": "Forward, backward and central differences",
+          "10": "Gauss, Gauss-Jordan, Seidel and Jacobi"}
+TAGS = {"5": "Line or polynomial fit", "6": "6 methods", "7": "4 rules", "8": "9 formulas", "10": "4 methods"}
+FONT_UI, FONT_MONO = "TkDefaultFont", "TkFixedFont"
+
+
+def pick_fonts():
+    global FONT_UI, FONT_MONO
+    have = set(tkfont.families())
+    FONT_UI = next((f for f in ("Google Sans", "Google Sans Text", "Product Sans") if f in have), "TkDefaultFont")
+    FONT_MONO = next((f for f in ("Product Sans") if f in have), "TkFixedFont")
+
+
+def ui(size=10, weight="normal"):
+    return (FONT_UI, size, weight)
+
+def mix(c1, c2, t):
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(p + (q - p) * t):02x}" for p, q in zip(a, b))
+
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+def animate(widget, ms, step, done=None):
+    start = time.perf_counter()
+
+    def tick():
+        t = min(1.0, (time.perf_counter() - start) * 1000 / ms)
+        step(ease_out(t))
+        if t < 1:
+            widget.after(15, tick)
+        elif done:
+            done()
+    tick()
+
+
+def round_rect(cv, x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+def apply_theme(root):
+    root.option_add("*TCombobox*Listbox.background", FIELD)
+    root.option_add("*TCombobox*Listbox.foreground", FG)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+    root.option_add("*TCombobox*Listbox.font", ui(10))
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TCombobox", fieldbackground=FIELD, background=CARD_HI, foreground=FG, arrowcolor=FG,
+                    bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD, padding=6)
+    style.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", FG)],
+              bordercolor=[("focus", ACCENT)])
+    style.configure("TCheckbutton", background=CARD, foreground=FG, font=ui(10))
+    style.map("TCheckbutton", background=[("active", CARD)])
+
+
+class FxButton(tk.Label):
+
+    def __init__(self, parent, text, command, bg=ACCENT, hover=ACCENT_HI, fg="white", font=None, padx=24, pady=9):
+        super().__init__(parent, text=text, bg=bg, fg=fg, font=font or ui(11, "bold"), padx=padx, pady=pady, cursor="hand2")
+        self.base, self.hi, self.command = bg, hover, command
+        self.level = self.goal = 0.0
+        self.running = False
+        self.bind("<Enter>", lambda e: self.fade(1))
+        self.bind("<Leave>", lambda e: self.fade(0))
+        self.bind("<ButtonPress-1>", lambda e: self.config(bg=mix(self.hi, "#000000", 0.25)))
+        self.bind("<ButtonRelease-1>", self.release)
+
+    def fade(self, goal):
+        self.goal = goal
+        if not self.running:
+            self.running = True
+            self.step()
+
+    def step(self):
+        d = self.goal - self.level
+        self.level = self.goal if abs(d) < 0.05 else self.level + d * 0.3
+        self.config(bg=mix(self.base, self.hi, self.level))
+        if self.level != self.goal:
+            self.after(16, self.step)
+        else:
+            self.running = False
+
+    def release(self, event):
+        self.config(bg=mix(self.base, self.hi, self.level))
+        if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+            self.command()
+
+def draw_plot(cv, spec, progress=1.0):
+    cv.delete("all")
+    w, h = cv.winfo_width(), cv.winfo_height()
+    if w < 80 or h < 80:
+        return
+    if not spec:
+        cv.create_text(w / 2, h / 2, text="The graph appears here after you press Solve", fill=MUTED, font=ui(11))
+        return
+    if "bars" in spec:
+        return draw_bars(cv, spec["bars"], progress, w, h)
+
+    curve = []
+    if spec.get("fn"):
+        for i in range(301):
+            x = spec["lo"] + (spec["hi"] - spec["lo"]) * i / 300
+            try:
+                y = float(spec["fn"](x))
+            except Exception:
+                continue
+            if math.isfinite(y):
+                curve.append((x, y))
+    points = spec.get("points", [])
+    extra = [(spec["shade"][0], 0)] if "shade" in spec else []
+    everything = curve + points + extra
+    if not everything:
+        return
+    x0, x1 = min(p[0] for p in everything), max(p[0] for p in everything)
+    y0, y1 = min(p[1] for p in everything), max(p[1] for p in everything)
+    if y0 == y1:
+        y0, y1 = y0 - 1, y1 + 1
+    L, R, T, B = 62, 24, 18, 34
+    px = lambda x: L + (x - x0) / ((x1 - x0) or 1) * (w - L - R)
+    py = lambda y: h - B - (y - y0) / (y1 - y0) * (h - T - B)
+
+    for k in range(5):
+        gy, gx = y0 + (y1 - y0) * k / 4, x0 + (x1 - x0) * k / 4
+        cv.create_line(L, py(gy), w - R, py(gy), fill=BORDER)
+        cv.create_text(L - 8, py(gy), text=fmt(gy), fill=MUTED, anchor="e", font=ui(8))
+        cv.create_text(px(gx), h - B + 14, text=fmt(gx), fill=MUTED, font=ui(8))
+    if y0 < 0 < y1:
+        cv.create_line(L, py(0), w - R, py(0), fill=MUTED)
+
+    shown = curve[:max(2, int(len(curve) * progress))]
+    if "shade" in spec:
+        a, b = spec["shade"]
+        seg = [p for p in shown if a <= p[0] <= b]
+        if len(seg) > 1:
+            poly = [(seg[0][0], 0)] + seg + [(seg[-1][0], 0)]
+            cv.create_polygon([c for p in poly for c in (px(p[0]), py(p[1]))], fill=mix(FIELD, ACCENT, 0.35), outline="")
+    if len(shown) > 1:
+        cv.create_line([c for p in shown for c in (px(p[0]), py(p[1]))], fill=ACCENT, width=3)
+    if "tangent" in spec:
+        tx, ty, slope = spec["tangent"]
+        cv.create_line(px(x0), py(ty + slope * (x0 - tx)), px(x1), py(ty + slope * (x1 - tx)), fill=BLUE, dash=(6, 4), width=2)
+        cv.create_oval(px(tx) - 5, py(ty) - 5, px(tx) + 5, py(ty) + 5, fill=BLUE, outline="")
+    for x, y in points:
+        cv.create_oval(px(x) - 5, py(y) - 5, px(x) + 5, py(y) + 5, fill=FG, outline="")
+    if spec.get("mark") is not None and progress >= 1:
+        cv.create_oval(px(spec["mark"]) - 7, py(0) - 7, px(spec["mark"]) + 7, py(0) + 7, fill=RED, outline="")
+
+
+def draw_bars(cv, bars, progress, w, h):
+    names, vals = bars
+    vals = [v if math.isfinite(v) else 0.0 for v in vals]
+    L, R, T, B = 40, 24, 34, 40
+    lo, hi = min(0, *vals), max(0, *vals)
+    py = lambda y: h - B - (y - lo) / ((hi - lo) or 1) * (h - T - B)
+    slot = (w - L - R) / len(vals)
+    cv.create_line(L, py(0), w - R, py(0), fill=MUTED)
+    for i, (name, v) in enumerate(zip(names, vals)):
+        cx, bw, top = L + slot * (i + 0.5), min(70, slot * 0.5), py(v * progress)
+        cv.create_rectangle(cx - bw / 2, min(py(0), top), cx + bw / 2, max(py(0), top), fill=ACCENT, outline="")
+        cv.create_text(cx, h - B + 18, text=name, fill=MUTED, font=ui(10))
+        cv.create_text(cx, top - 12 if v >= 0 else top + 12, text=fmt(v), fill=FG, font=ui(10, "bold"))
+
+
+def split_result(text):
+    blocks, heading, chips = text.split("\n\n"), "", []
+    if blocks and ": " not in blocks[0] and "\n" not in blocks[0]:
+        heading = blocks.pop(0)
+    if blocks:
+        rest = []
+        for line in blocks[0].split("\n"):
+            key, sep, val = line.partition(": ")
+            if sep and len(val) <= 26 and "=" not in key:
+                chips.append((key, val))
+            else:
+                rest.append(line)
+        blocks[0] = "\n".join(rest)
+    return heading, chips, "\n\n".join(b for b in blocks if b.strip())
+
+#homepage animation
+class HomePage(tk.Canvas):
+    def __init__(self, parent, app, chapters):
+        super().__init__(parent, bg=BG, highlightthickness=0)
+        self.app, self.chapters, self.cards = app, chapters, []
+        self.bind("<Configure>", lambda e: self.layout())
+
+    def on_show(self):
+        self.layout(replay=True)
+
+    def layout(self, replay=False):
+        self.delete("all")
+        W, margin, gap, height, top = self.winfo_width(), 48, 18, 170, 190
+        if W < 100:
+            return
+        self.create_oval(margin, 40, margin + 14, 54, fill=ACCENT, outline="")
+        self.create_text(margin + 26, 47, text="Numerical Methods for ECE", anchor="w", fill=FG, font=ui(14, "bold"))
+        self.create_text(margin, 98, text="Choose a calculator", anchor="w", fill=FG, font=ui(30))
+        self.create_text(margin, 140, text="Open a chapter, type in your values and press Solve.",
+                         anchor="w", fill=MUTED, font=ui(11))
+        cols = 3 if W >= 980 else 2 if W >= 640 else 1
+        width = (W - 2 * margin - gap * (cols - 1)) / cols
+        self.cards = []
+        for i, chapter in enumerate(self.chapters):
+            x, y = margin + (i % cols) * (width + gap), top + (i // cols) * (height + gap)
+            card = self.draw_card(i, chapter, x, y, width, height)
+            self.cards.append(card)
+            if replay:
+                card["intro"] = 0.0
+                self.render(card)
+                self.after(i * 80, lambda c=card: animate(self, 450, lambda t: (c.update(intro=t), self.render(c))))
+
+    def draw_card(self, i, chapter, x, y, w, h):
+        num, name = chapter["num"], chapter["name"]
+        tag = f"card{i}"
+        card = dict(intro=1.0, hover=0.0, goal=0.0, off=0.0, arrow_off=0.0, busy=False, texts=[])
+        card["tab"] = round_rect(self, x + w - 74, y - 9, x + w - 24, y + 16, 7, fill=CARD_HI, outline=BORDER, tags=tag)
+        card["body"] = round_rect(self, x, y, x + w, y + h, 18, fill=CARD, outline=BORDER, tags=tag)
+        for text, tx, ty, kind, font, anchor in [
+                (f"CHAPTER {num}", x + 24, y + 28, "muted", ui(9, "bold"), "w"),
+                (name, x + 24, y + 72, "fg", ui(20, "bold"), "w"),
+                (BLURBS[num], x + 24, y + 104, "muted", ui(10), "w"),
+                (TAGS[num], x + 24, y + h - 26, "accent", ui(10, "bold"), "w"),
+                ("→", x + w - 28, y + h - 28, "accent", ui(18, "bold"), "e")]:
+            item = self.create_text(tx, ty, text=text, fill=BG, font=font, anchor=anchor, tags=tag, width=w - 48)
+            card["texts"].append((item, kind))
+            if text == "→":
+                card["arrow"] = item
+        self.tag_bind(tag, "<Enter>", lambda e, c=card: self.set_goal(c, 1))
+        self.tag_bind(tag, "<Leave>", lambda e, c=card: self.set_goal(c, 0))
+        self.tag_bind(tag, "<Button-1>", lambda e, k=i: self.app.show(f"ch{self.chapters[k]['num']}"))
+        self.render(card)
+        return card
+
+    def set_goal(self, card, goal):
+        card["goal"] = goal
+        self.config(cursor="hand2" if goal else "")
+        if not card["busy"]:
+            card["busy"] = True
+            self.hover_step(card)
+
+    def hover_step(self, card):
+        d = card["goal"] - card["hover"]
+        card["hover"] = card["goal"] if abs(d) < 0.03 else card["hover"] + d * 0.3
+        self.render(card)
+        if card["hover"] != card["goal"]:
+            self.after(16, lambda: self.hover_step(card))
+        else:
+            card["busy"] = False
+
+    def render(self, c):
+        it, hv = c["intro"], c["hover"]
+        dy = 40 * (1 - it) - 7 * hv
+        for item in [c["tab"], c["body"]] + [t for t, _ in c["texts"]]:
+            self.move(item, 0, dy - c["off"])
+        self.move(c["arrow"], 10 * hv - c["arrow_off"], 0)
+        c["off"], c["arrow_off"] = dy, 10 * hv
+        edge = mix(mix(BG, BORDER, it), ACCENT, hv)
+        self.itemconfigure(c["body"], fill=mix(mix(BG, CARD, it), CARD_HI, hv), outline=edge)
+        self.itemconfigure(c["tab"], fill=mix(mix(BG, CARD_HI, it), ACCENT, hv * 0.6), outline=edge)
+        shades = {"fg": FG, "muted": MUTED, "accent": ACCENT}
+        for item, kind in c["texts"]:
+            self.itemconfigure(item, fill=mix(BG, shades[kind], it))
+
+#chapter calculator page
+class ChapterPage(tk.Frame):
+    def __init__(self, app, chapter):
+        super().__init__(app.stage, bg=BG)
+        self.app, self.solver, self.defaults, self.fields = app, chapter["solver"], chapter["defaults"], chapter["fields"]
+        self.inputs, self.spec, self.gen = {}, None, 0
+
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x", padx=32, pady=(24, 14))
+        FxButton(header, "←  Home", lambda: app.show("home", -1), bg=CARD_HI, hover=BORDER, fg=FG,
+                 font=ui(10, "bold"), padx=16, pady=8).pack(side="left")
+        tk.Label(header, text=f"Chapter {chapter['num']}  ·  {chapter['name']}", bg=BG, fg=FG, font=ui(20, "bold")).pack(side="left", padx=18)
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="both", expand=True, padx=32, pady=(0, 24))
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+        left = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        left.grid(row=0, column=0, sticky="ns", padx=(0, 16))
+        right = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        right.grid(row=0, column=1, sticky="nsew")
+
+        inner = tk.Frame(left, bg=CARD)
+        inner.pack(fill="both", expand=True, padx=18, pady=16)
+        tk.Label(inner, text="Inputs", bg=CARD, fg=FG, font=ui(14, "bold")).pack(anchor="w")
+        for key, label, kind, options in self.fields:
+            self.inputs[key] = self.make_input(inner, label, kind, options)
+        buttons = tk.Frame(inner, bg=CARD)
+        buttons.pack(anchor="w", pady=(20, 0))
+        FxButton(buttons, "Solve", self.solve, padx=48, pady=11).pack(side="left")
+        FxButton(buttons, "Clear", self.reset, bg=CARD_HI, hover=BORDER, fg=FG, padx=24, pady=11).pack(side="left", padx=10)
+
+        self.plot = tk.Canvas(right, bg=FIELD, highlightthickness=0, height=300)
+        self.plot.pack(fill="both", expand=True, padx=14, pady=(14, 8))
+        self.plot.bind("<Configure>", lambda e: draw_plot(self.plot, self.spec))
+        self.heading = tk.Label(right, text="", bg=CARD, fg=ACCENT, font=ui(13, "bold"), anchor="w")
+        self.heading.pack(fill="x", padx=16)
+        self.chips = tk.Frame(right, bg=CARD)
+        self.chips.pack(fill="x", padx=12)
+        self.details = ScrolledText(right, height=9, bg=FIELD, fg=FG, relief="flat", wrap="none", font=(FONT_MONO, 10))
+        self.details.tag_config("error", foreground=RED)
+        self.details.pack(fill="x", padx=14, pady=(8, 14))
+        self.reset()
+
+    def make_input(self, parent, label, kind, options):
+        if kind == "check":
+            var = tk.BooleanVar()
+            ttk.Checkbutton(parent, text=label, variable=var).pack(anchor="w", pady=(12, 2))
+            return var.get, var.set
+        tk.Label(parent, text=label, bg=CARD, fg=MUTED, font=ui(9)).pack(anchor="w", pady=(12, 3))
+        if kind == "text":
+            box = tk.Text(parent, height=6, width=34, font=(FONT_MONO, 10), **ENTRY_STYLE)
+            box.pack(fill="x")
+
+            def set_text(value):
+                box.delete("1.0", "end")
+                box.insert("1.0", value)
+            return (lambda: box.get("1.0", "end")), set_text
+        var = tk.StringVar()
+        if kind == "combo":
+            ttk.Combobox(parent, textvariable=var, values=options, state="readonly", width=32).pack(fill="x")
+        else:
+            entry = tk.Entry(parent, textvariable=var, width=34, font=ui(11), **ENTRY_STYLE)
+            entry.pack(fill="x", ipady=5)
+            entry.bind("<Return>", lambda e: self.solve())
+        return var.get, var.set
+
+    def reset(self):
+        for key, _, kind, _ in self.fields:
+            self.inputs[key][1](self.defaults.get(key, False if kind == "check" else ""))
+        self.spec = None
+        self.show("", [], "")
+
+    def solve(self):
+        values = {key: get() for key, (get, _) in self.inputs.items()}
+        try:
+            text, self.spec = self.solver(values, None)
+            self.show(*split_result(text))
+        except Exception as problem:
+            self.spec = None
+            self.show("", [], f"Please check the inputs ({problem}).", error=True)
+
+    def show(self, heading, chips, details, error=False):
+        self.heading.config(text=heading)
+        for child in self.chips.winfo_children():
+            child.destroy()
+        for i, (key, value) in enumerate(chips):
+            chip = tk.Frame(self.chips, bg=FIELD, padx=12, pady=6)
+            chip.grid(row=i // 4, column=i % 4, padx=4, pady=4, sticky="w")
+            tk.Label(chip, text=key, bg=FIELD, fg=MUTED, font=ui(9)).pack(anchor="w")
+            tk.Label(chip, text=value, bg=FIELD, fg=ACCENT, font=ui(13, "bold")).pack(anchor="w")
+        self.details.delete("1.0", "end")
+        self.details.insert("1.0", details, "error" if error else "")
+        self.animate_plot()
+
+    def animate_plot(self):
+        self.gen += 1
+        gen = self.gen
+        animate(self, 600, lambda t: draw_plot(self.plot, self.spec, t) if gen == self.gen else None)
+
+    def on_show(self):
+        self.animate_plot()
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Final PIT-Numerical Methods")
+        self.geometry("1120x800")
+        self.minsize(900, 700)
+        self.configure(bg=BG)
+        pick_fonts()
+        apply_theme(self)
+        self.stage = tk.Frame(self, bg=BG)
+        self.stage.pack(fill="both", expand=True)
+
+        chapters = []
+        for title, solver, defaults, fields in CHAPTERS:
+            _, num, name = title.split(None, 2)
+            chapters.append(dict(num=num, name=name, solver=solver, defaults=defaults, fields=fields))
+        self.pages = {"home": HomePage(self.stage, self, chapters)}
+        for chapter in chapters:
+            self.pages[f"ch{chapter['num']}"] = ChapterPage(self, chapter)
+        self.current, self.busy = None, False
+        self.show("home")
+
+    def show(self, name, direction=1):
+        if self.busy or name == self.current:
+            return
+        new, old = self.pages[name], self.pages.get(self.current)
+        new.place(relx=0 if old is None else direction, rely=0, relwidth=1, relheight=1)
+        tk.Misc.lift(new)
+        self.current = name
+
+        def finish():
+            if old is not None:
+                old.place_forget()
+            self.busy = False
+            self.after(120 if old is None else 0, new.on_show)
+        if old is None:
+            return finish()
+        self.busy = True
+        animate(self, 340, lambda t: (new.place_configure(relx=direction * (1 - t)),
+                                      old.place_configure(relx=-direction * 0.25 * t)), finish)
+
+
+def main():
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    main()
